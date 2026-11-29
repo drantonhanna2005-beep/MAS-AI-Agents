@@ -1494,6 +1494,7 @@ async function streamChat(payload) {
   const buf = [];
   const stateRef = { thinkEl: null, firstContent: true, ctext: null, userDiv: payload.__userDiv || null };
   const cleanPayload = { ...payload }; delete cleanPayload.__userDiv; delete cleanPayload.__skipUserAdd;
+  if (state.agentHint && !cleanPayload.agent_hint) cleanPayload.agent_hint = state.agentHint;
   try {
     let res;
     if (cleanPayload.retry_message_id) {
@@ -1547,10 +1548,29 @@ document.addEventListener("langchange", async () => {
   else renderConvNav();
   updateScrollBtn();
   bindChips();
+  const activeSvc = $(".overlay[data-svc-kind]");
+  if (activeSvc) {
+    const kind = activeSvc.dataset.svcKind;
+    activeSvc.remove();
+    openModal(kind);
+  }
 });
 
 /* ---------------- النوافذ ---------------- */
-function openModal(kind) { ({ settings: modalSettings, agents: modalAgents, links: modalLinks, gpa: modalGPA, cv: modalCV, library: modalLibrary }[kind] || (() => {}))(); }
+function openModal(kind) {
+  closeSidebarOnMobile();
+  ({
+    settings: modalSettings,
+    agents: modalAgents,
+    links: modalLinks,
+    gpa: modalGPA,
+    cv: modalCV,
+    library: modalLibrary,
+    expenses: modalExpenses,
+    newStudents: modalNewStudents,
+    housing: modalHousing,
+  }[kind] || (() => {}))();
+}
 $$("[data-open]").forEach((b) => b.addEventListener("click", () => openModal(b.dataset.open)));
 $("#searchBtn")?.addEventListener("click", modalSearch);
 
@@ -1685,15 +1705,384 @@ function modalAgents() {
 
 /* ------- نافذة الروابط ------- */
 async function modalLinks() {
-  const d = await api(`/api/links?lang=${LANG}`);
-  const icons = { "جروبات": "💬", "Groups": "💬", "درويفات": "📁", "Drives": "📁", "جامعة": "🏛️", "University": "🏛️", "مراجع": "🔖", "References": "🔖" };
-  const groups = {};
-  for (const l of d.links) (groups[l.category] ??= []).push(l);
-  modalShell(t("m_links_title"), Object.entries(groups).map(([cat, items]) => `
-    <div class="link-group"><h3>${icons[cat] || "🔗"} ${esc(cat)}</h3>
-      ${items.map((l) => `<div class="link-item"><span>${esc(l.name)}</span>
-        <a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener">${t("open")}</a></div>`).join("")}
-    </div>`).join(""));
+  const ov = modalShell(t("m_links_title"), renderServiceLoadingHTML());
+  const body = $(".modal-body", ov);
+  const load = async () => {
+    body.innerHTML = renderServiceLoadingHTML();
+    try {
+      const d = await api(`/api/links?lang=${encodeURIComponent(LANG)}`);
+      const links = Array.isArray(d?.links) ? d.links : [];
+      if (!links.length) {
+        body.innerHTML = renderServiceEmptyCard(t("svc_no_links"), t("svc_links_empty"), "");
+        return;
+      }
+      const icons = { "جروبات": "💬", "Groups": "💬", "درويفات": "📁", "Drives": "📁", "جامعة": "🏛️", "University": "🏛️", "مراجع": "🔖", "References": "🔖" };
+      const groups = {};
+      for (const l of links) (groups[l.category || (LANG === "ar" ? "روابط" : "Links")] ??= []).push(l);
+      body.innerHTML = Object.entries(groups).map(([cat, items]) => `
+        <div class="link-group"><h3>${icons[cat] || "🔗"} ${esc(cat)}</h3>
+          ${items.map((l) => `<div class="link-item"><span>${esc(l.name)}</span>
+            <a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener">${t("open")}</a></div>`).join("")}
+        </div>`).join("");
+    } catch (e) {
+      body.innerHTML = renderServiceErrorHTML(e);
+      $("[data-svc-retry]", body)?.addEventListener("click", load);
+    }
+  };
+  await load();
+}
+
+/* ------- خدمات الجامعة: أدوات مشتركة + المصاريف والدفع + خدمات المستجدين + السكن والخدمات ------- */
+async function fetchServiceContext(agentId) {
+  const [agentsRes, linksRes, healthRes] = await Promise.all([
+    api(`/api/agents?lang=${encodeURIComponent(LANG)}`),
+    api(`/api/links?lang=${encodeURIComponent(LANG)}`),
+    api("/api/health"),
+  ]);
+  const agents = Array.isArray(agentsRes?.agents) ? agentsRes.agents : [];
+  if (agents.length) state.agents = agents;
+  if (agentsRes?.orchestrator) state.orch = agentsRes.orchestrator;
+  if (healthRes) state.health = healthRes;
+  const agent = agents.find((a) => a.id === agentId) || null;
+  const links = Array.isArray(linksRes?.links) ? linksRes.links : [];
+  return { agent, links, health: healthRes || {} };
+}
+
+function findPortalLink(links) {
+  return (links || []).find((l) => /sls\.sphinx\.edu\.eg/i.test(l.url || "")) || null;
+}
+
+function renderServiceLoadingHTML() {
+  return `<div class="svc-state svc-loading" role="status" aria-live="polite">
+    <span class="svc-spinner" aria-hidden="true"></span>
+    <span>${t("svc_loading")}</span>
+  </div>`;
+}
+
+function renderServiceErrorHTML(err) {
+  return `<div class="svc-state svc-error" role="alert">
+    <svg class="ic"><use href="#i-info"/></svg>
+    <div class="svc-state-txt">
+      <b>${t("svc_error")}</b>
+      <p>${esc(err?.message || t("err_generic"))}</p>
+    </div>
+    <button type="button" class="btn primary" data-svc-retry>${t("svc_retry")}</button>
+  </div>`;
+}
+
+function renderServiceEmptyCard(title, message, badge = t("svc_backend_needed_badge")) {
+  return `<div class="svc-empty-card">
+    <div class="svc-empty-top">
+      <span class="svc-empty-ic"><svg class="ic"><use href="#i-info"/></svg></span>
+      <b>${esc(title)}</b>
+      ${badge ? `<span class="svc-badge warn">${esc(badge)}</span>` : ""}
+    </div>
+    <p>${esc(message)}</p>
+  </div>`;
+}
+
+function renderServiceBanner(agent, health, subText, portalLink) {
+  const chunks = health?.index?.chunks ?? 0;
+  const kbText = chunks > 0 ? t("svc_kb_chunks", { n: chunks }) : t("svc_kb_empty");
+  const webText = health?.web_search ? t("svc_web_on") : t("svc_web_off");
+  return `<div class="svc-banner">
+    <div class="svc-banner-head">
+      <div class="svc-banner-id">
+        <span class="svc-emoji" aria-hidden="true">${agent?.emoji || "🏛️"}</span>
+        <div>
+          <div class="svc-banner-title">${esc(agent?.name || "")} <small>${esc(agent?.role || "")}</small></div>
+          <p class="svc-banner-sub">${esc(subText)}</p>
+        </div>
+      </div>
+      <div class="svc-banner-acts">
+        ${portalLink ? `<a class="btn primary" href="${esc(portalLink.url)}" target="_blank" rel="noopener"><svg class="ic"><use href="#i-open"/></svg>${t("svc_open_portal")}</a>` : ""}
+        ${agent ? `<button type="button" class="btn" data-svc-route="${esc(agent.id)}"><svg class="ic"><use href="#i-spark"/></svg>${t("svc_route_agent")}</button>` : ""}
+        <button type="button" class="btn ghost" data-svc-refresh title="${t("svc_refresh")}"><svg class="ic"><use href="#i-refresh"/></svg>${t("svc_refresh")}</button>
+      </div>
+    </div>
+    <div class="svc-meta-pills">
+      <span class="svc-pill">${esc(kbText)}</span>
+      <span class="svc-pill">${esc(webText)}</span>
+      ${agent?.description ? `<span class="svc-pill wide">${esc(agent.description)}</span>` : ""}
+    </div>
+  </div>`;
+}
+
+function renderOfficialLinksCard(links, titleKey = "svc_official_links") {
+  if (!links || !links.length) {
+    return `<section class="svc-card">
+      <div class="svc-card-head"><svg class="ic"><use href="#i-open"/></svg><h3>${t(titleKey)}</h3></div>
+      ${renderServiceEmptyCard(t("svc_no_links"), t("svc_links_empty"), "")}
+    </section>`;
+  }
+  return `<section class="svc-card">
+    <div class="svc-card-head"><svg class="ic"><use href="#i-open"/></svg><h3>${t(titleKey)}</h3></div>
+    <div class="svc-links-list">
+      ${links.map((l) => `<div class="link-item">
+        <div class="svc-link-meta"><span>${esc(l.name)}</span><small>${esc(l.category || "")}</small></div>
+        <a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener">${t("open")}</a>
+      </div>`).join("")}
+    </div>
+  </section>`;
+}
+
+function askServiceAgent(agentId, queryText, overlay) {
+  if (state.streaming) { toast(t("svc_wait_stream"), true); return; }
+  if (agentId) {
+    state.agentHint = agentId;
+    const a = agentOf(agentId);
+    if (els.agentBadge && a) els.agentBadge.textContent = `${a.emoji} ${a.name}`;
+  }
+  overlay?.remove();
+  els.input.value = queryText;
+  autosize();
+  send();
+}
+
+function routeServiceAgent(agentId, overlay) {
+  const a = agentOf(agentId);
+  state.agentHint = agentId;
+  if (els.agentBadge && a) els.agentBadge.textContent = `${a.emoji} ${a.name}`;
+  overlay?.remove();
+  els.input.focus();
+  if (a) toast(t("t_switch_agent", { a: a.name, e: a.emoji }));
+}
+
+function bindServiceActions(ov, reloadFn) {
+  const body = $(".modal-body", ov);
+  $("[data-svc-retry]", body)?.addEventListener("click", reloadFn);
+  $("[data-svc-refresh]", body)?.addEventListener("click", reloadFn);
+  $$("[data-svc-route]", body).forEach((b) =>
+    b.addEventListener("click", () => routeServiceAgent(b.dataset.svcRoute, ov)));
+  $$("[data-svc-ask]", body).forEach((b) =>
+    b.addEventListener("click", () => askServiceAgent(b.dataset.svcAgent, b.dataset.svcAsk, ov)));
+}
+
+/* ------- 1. شاشة المصاريف والدفع ------- */
+async function modalExpenses() {
+  const ov = modalShell(t("exp_title"), renderServiceLoadingHTML(), true);
+  ov.dataset.svcKind = "expenses";
+  const body = $(".modal-body", ov);
+
+  const load = async () => {
+    body.innerHTML = renderServiceLoadingHTML();
+    try {
+      const { agent, links, health } = await fetchServiceContext("finance");
+      const portalLink = findPortalLink(links);
+      const univLinks = links.filter((l) => /جامعة|University|جروبات|Groups/i.test(l.category || ""));
+
+      body.innerHTML = `
+        ${renderServiceBanner(agent, health, t("exp_sub"), portalLink)}
+        <div class="svc-grid">
+          <section class="svc-card">
+            <div class="svc-card-head"><svg class="ic"><use href="#i-wallet"/></svg><div><h3>${t("exp_sec_fees")}</h3><small>${t("exp_sec_fees_desc")}</small></div></div>
+            ${renderServiceEmptyCard(t("svc_empty_title"), t("exp_empty_fees"))}
+            <div class="svc-card-acts">
+              <button type="button" class="btn" data-svc-agent="finance" data-svc-ask="${esc(t("exp_q_fees"))}">${t("exp_ask_fees")}</button>
+              ${portalLink ? `<a class="btn ghost" href="${esc(portalLink.url)}" target="_blank" rel="noopener">${t("svc_open_portal")}</a>` : ""}
+            </div>
+          </section>
+
+          <section class="svc-card">
+            <div class="svc-card-head"><svg class="ic"><use href="#i-wallet"/></svg><div><h3>${t("exp_sec_methods")}</h3><small>${t("exp_sec_methods_desc")}</small></div></div>
+            ${agent?.description ? `<div class="note"><b>${t("exp_agent_overview")}:</b> ${esc(agent.description)}</div>` : ""}
+            ${renderServiceEmptyCard(t("svc_empty_title"), t("exp_empty_methods"))}
+            <div class="svc-card-acts">
+              <button type="button" class="btn" data-svc-agent="finance" data-svc-ask="${esc(t("exp_q_methods"))}">${t("exp_ask_methods")}</button>
+            </div>
+          </section>
+
+          <section class="svc-card">
+            <div class="svc-card-head"><svg class="ic"><use href="#i-bank"/></svg><div><h3>${t("exp_sec_banks")}</h3><small>${t("exp_sec_banks_desc")}</small></div></div>
+            ${renderServiceEmptyCard(t("svc_empty_title"), t("exp_empty_banks"))}
+            <div class="svc-card-acts">
+              ${portalLink ? `<a class="btn ghost" href="${esc(portalLink.url)}" target="_blank" rel="noopener">${t("svc_open_portal")}</a>` : ""}
+            </div>
+          </section>
+
+          <section class="svc-card">
+            <div class="svc-card-head"><svg class="ic"><use href="#i-file"/></svg><div><h3>${t("exp_sec_steps")}</h3><small>${t("exp_sec_steps_desc")}</small></div></div>
+            ${renderServiceEmptyCard(t("svc_empty_title"), t("exp_empty_steps"))}
+            <div class="svc-card-acts">
+              <button type="button" class="btn" data-svc-agent="finance" data-svc-ask="${esc(t("exp_q_instapay"))}">${t("exp_ask_instapay")}</button>
+            </div>
+          </section>
+
+          <section class="svc-card svc-span2">
+            <div class="svc-card-head"><svg class="ic"><use href="#i-clock"/></svg><div><h3>${t("exp_sec_periods")}</h3><small>${t("exp_sec_periods_desc")}</small></div></div>
+            ${renderServiceEmptyCard(t("svc_empty_title"), t("exp_empty_periods"))}
+            <div class="svc-card-acts">
+              <button type="button" class="btn" data-svc-agent="finance" data-svc-ask="${esc(t("exp_q_late"))}">${t("exp_ask_late")}</button>
+              ${portalLink ? `<a class="btn ghost" href="${esc(portalLink.url)}" target="_blank" rel="noopener">${t("svc_open_portal")}</a>` : ""}
+            </div>
+          </section>
+        </div>
+        ${renderOfficialLinksCard(univLinks.length ? univLinks : links)}`;
+      bindServiceActions(ov, load);
+    } catch (e) {
+      body.innerHTML = renderServiceErrorHTML(e);
+      bindServiceActions(ov, load);
+    }
+  };
+  await load();
+}
+
+/* ------- 2. شاشة خدمات الطلاب الجدد ------- */
+async function modalNewStudents() {
+  const ov = modalShell(t("ns_title"), renderServiceLoadingHTML(), true);
+  ov.dataset.svcKind = "newStudents";
+  const body = $(".modal-body", ov);
+  let activeTab = "all";
+
+  const applyTab = () => {
+    $$(".svc-tab", body).forEach((b) => b.classList.toggle("on", b.dataset.nsTab === activeTab));
+    $$("[data-ns-section]", body).forEach((sec) => {
+      sec.classList.toggle("hidden", activeTab !== "all" && sec.dataset.nsSection !== activeTab);
+    });
+  };
+
+  const load = async () => {
+    body.innerHTML = renderServiceLoadingHTML();
+    try {
+      const { agent, links, health } = await fetchServiceContext("campus");
+      const portalLink = findPortalLink(links);
+      const relevantLinks = links.filter((l) => /جامعة|University|جروبات|Groups/i.test(l.category || ""));
+
+      body.innerHTML = `
+        ${renderServiceBanner(agent, health, t("ns_sub"), portalLink)}
+        <div class="svc-tabs" role="tablist" aria-label="${esc(t("ns_title"))}">
+          <button type="button" class="svc-tab on" data-ns-tab="all" role="tab">${t("ns_tab_all")}</button>
+          <button type="button" class="svc-tab" data-ns-tab="docs" role="tab">${t("ns_tab_docs")}</button>
+          <button type="button" class="svc-tab" data-ns-tab="id" role="tab">${t("ns_tab_id")}</button>
+          <button type="button" class="svc-tab" data-ns-tab="mil" role="tab">${t("ns_tab_mil")}</button>
+          <button type="button" class="svc-tab" data-ns-tab="bus" role="tab">${t("ns_tab_bus")}</button>
+        </div>
+
+        <div class="svc-sections">
+          <section class="svc-card" data-ns-section="docs">
+            <div class="svc-card-head"><svg class="ic"><use href="#i-file"/></svg><div><h3>${t("ns_sec_a")}</h3></div></div>
+            <div class="svc-subgrid">
+              <div>
+                <h4 class="svc-subhead">${t("ns_docs_papers")}</h4>
+                ${renderServiceEmptyCard(t("svc_empty_title"), t("ns_docs_empty_papers"))}
+              </div>
+              <div>
+                <h4 class="svc-subhead">${t("ns_docs_instructions")}</h4>
+                ${renderServiceEmptyCard(t("svc_empty_title"), t("ns_docs_empty_instr"))}
+              </div>
+            </div>
+            <div class="svc-card-acts">
+              <button type="button" class="btn" data-svc-agent="campus" data-svc-ask="${esc(t("ns_q_docs"))}">${t("ns_ask_docs")}</button>
+              ${portalLink ? `<a class="btn ghost" href="${esc(portalLink.url)}" target="_blank" rel="noopener">${t("svc_open_portal")}</a>` : ""}
+            </div>
+          </section>
+
+          <section class="svc-card" data-ns-section="id">
+            <div class="svc-card-head"><svg class="ic"><use href="#i-id"/></svg><div><h3>${t("ns_sec_b")}</h3></div></div>
+            <div class="svc-subgrid">
+              <div>
+                <h4 class="svc-subhead">${t("ns_id_obtain")}</h4>
+                ${renderServiceEmptyCard(t("svc_empty_title"), t("ns_id_empty_obtain"))}
+              </div>
+              <div>
+                <h4 class="svc-subhead">${t("ns_id_steps")}</h4>
+                ${renderServiceEmptyCard(t("svc_empty_title"), t("ns_id_empty_steps"))}
+              </div>
+            </div>
+            <div class="svc-card-acts">
+              <button type="button" class="btn" data-svc-agent="campus" data-svc-ask="${esc(t("ns_q_id"))}">${t("ns_ask_id")}</button>
+            </div>
+          </section>
+
+          <section class="svc-card" data-ns-section="mil">
+            <div class="svc-card-head"><svg class="ic"><use href="#i-shield"/></svg><div><h3>${t("ns_sec_c")}</h3></div></div>
+            <div class="svc-subgrid">
+              <div>
+                <h4 class="svc-subhead">${t("ns_mil_info")}</h4>
+                ${renderServiceEmptyCard(t("svc_empty_title"), t("ns_mil_empty_info"))}
+              </div>
+              <div>
+                <h4 class="svc-subhead">${t("ns_mil_proc")}</h4>
+                ${renderServiceEmptyCard(t("svc_empty_title"), t("ns_mil_empty_proc"))}
+              </div>
+            </div>
+            <div class="svc-card-acts">
+              <button type="button" class="btn" data-svc-agent="campus" data-svc-ask="${esc(t("ns_q_mil"))}">${t("ns_ask_mil")}</button>
+            </div>
+          </section>
+
+          <section class="svc-card" data-ns-section="bus">
+            <div class="svc-card-head"><svg class="ic"><use href="#i-bus"/></svg><div><h3>${t("ns_sec_d")}</h3></div></div>
+            <div class="svc-subgrid">
+              <div>
+                <h4 class="svc-subhead">${t("ns_bus_info")}</h4>
+                ${renderServiceEmptyCard(t("svc_empty_title"), t("ns_bus_empty_info"))}
+              </div>
+              <div>
+                <h4 class="svc-subhead">${t("ns_bus_routes")}</h4>
+                ${renderServiceEmptyCard(t("svc_empty_title"), t("ns_bus_empty_routes"))}
+              </div>
+            </div>
+            <div class="svc-card-acts">
+              <button type="button" class="btn" data-svc-agent="campus" data-svc-ask="${esc(t("ns_q_bus"))}">${t("ns_ask_bus")}</button>
+            </div>
+          </section>
+        </div>
+
+        ${renderOfficialLinksCard(relevantLinks.length ? relevantLinks : links, "ns_resources_title")}`;
+
+      $$(".svc-tab", body).forEach((b) => b.addEventListener("click", () => {
+        activeTab = b.dataset.nsTab;
+        applyTab();
+      }));
+      applyTab();
+      bindServiceActions(ov, load);
+    } catch (e) {
+      body.innerHTML = renderServiceErrorHTML(e);
+      bindServiceActions(ov, load);
+    }
+  };
+  await load();
+}
+
+/* ------- 3. شاشة السكن والخدمات القريبة (خدمة إضافية غير مسندة لزميل آخر) ------- */
+async function modalHousing() {
+  const ov = modalShell(t("hs_title"), renderServiceLoadingHTML(), true);
+  ov.dataset.svcKind = "housing";
+  const body = $(".modal-body", ov);
+
+  const load = async () => {
+    body.innerHTML = renderServiceLoadingHTML();
+    try {
+      const { agent, links, health } = await fetchServiceContext("housing");
+      const portalLink = findPortalLink(links);
+
+      body.innerHTML = `
+        ${renderServiceBanner(agent, health, t("hs_sub"), portalLink)}
+        <div class="svc-grid">
+          <section class="svc-card">
+            <div class="svc-card-head"><svg class="ic"><use href="#i-home"/></svg><div><h3>${t("hs_sec_areas")}</h3></div></div>
+            ${renderServiceEmptyCard(t("svc_empty_title"), t("hs_empty_areas"))}
+            <div class="svc-card-acts">
+              <button type="button" class="btn primary" data-svc-agent="housing" data-svc-ask="${esc(t("hs_q_areas"))}">${t("hs_ask_areas")}</button>
+            </div>
+          </section>
+
+          <section class="svc-card">
+            <div class="svc-card-head"><svg class="ic"><use href="#i-search"/></svg><div><h3>${t("hs_sec_nearby")}</h3></div></div>
+            ${renderServiceEmptyCard(t("svc_empty_title"), t("hs_empty_nearby"))}
+            <div class="svc-card-acts">
+              <button type="button" class="btn primary" data-svc-agent="housing" data-svc-ask="${esc(t("hs_q_nearby"))}">${t("hs_ask_nearby")}</button>
+            </div>
+          </section>
+        </div>`;
+      bindServiceActions(ov, load);
+    } catch (e) {
+      body.innerHTML = renderServiceErrorHTML(e);
+      bindServiceActions(ov, load);
+    }
+  };
+  await load();
 }
 
 /* ------- نافذة حاسبة GPA ------- */
